@@ -1,0 +1,29 @@
+name: Build & Release APK
+on:
+  push:
+    branches: [ "alu-state-capture" ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: gradle assembleDebug --no-daemon
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: alu-state-capture-v0.1.0-pre
+          name: "ALU State Capture v0.1.0 (Prerelease)"
+          body: |
+            Automated cloud build of **ALU State Capture** (`dev.alu.statecapture`).
+            Download `app-debug.apk` to install.
+          files: app/build/outputs/apk/debug/app-debug.apk
+          prerelease: true

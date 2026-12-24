@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ALU State Capture</string>
+    <string name="default_target_package">com.gameloft.android.ANMP.GloftA9HM</string>
+    <string name="btn_start">Start Capture</string>
+    <string name="btn_stop">Stop Capture</string>
+    <string name="btn_export_json">Export JSON</string>
+    <string name="btn_export_pcap">Export PCAP</string>
+    <string name="btn_clear">Clear</string>
+    <string name="status_idle">Status: Idle</string>
+    <string name="status_running">Status: Capturing…</string>
+    <string name="notification_channel">alu_capture_channel</string>
+    <string name="notification_title">ALU State Capture Active</string>
+</resources>
