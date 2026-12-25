@@ -388,13 +388,15 @@ def patch_manifest(buf, factory_class=None, permissions=(), report=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="inp", required=True)
-    ap.add_argument("--out", dest="out", required=True)
+    ap.add_argument("--out", dest="out", required=False)
     ap.add_argument("--set-app-component-factory", default=None)
     ap.add_argument("--add-uses-permission", action="append", default=[])
     ap.add_argument("--report", default=None)
     ap.add_argument("--dump", action="store_true",
                     help="only dump top-level elements (no patch)")
     args = ap.parse_args()
+    if not args.dump and not args.out:
+        ap.error("--out is required unless --dump is used")
     buf = open(args.inp, "rb").read()
     if args.dump:
         hsz, pool, resmap, chunks = parse_axml(buf)
