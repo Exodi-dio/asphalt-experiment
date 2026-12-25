@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
@@ -172,9 +173,11 @@ static uintptr_t find_lib_base(const char *name) {
     char line[512];
     uintptr_t base = 0;
     while (fgets(line, sizeof(line), m)) {
-        if (strstr(line, name) && strstr(line, "r-xp") ||
-            (strstr(line, name) && strchr(line, 'x'))) {
-            base = strtoull(line, NULL, 16) & ~0xfffull;
+        if (!strstr(line, name)) continue;
+        /* format: start-end perms offset dev inode pathname */
+        unsigned long long start = 0, off = 0;
+        if (sscanf(line, "%llx-%*llx %*s %llx", &start, &off) == 2) {
+            base = (uintptr_t)start - (uintptr_t)off;
             break;
         }
     }
