@@ -11,12 +11,12 @@
 
 ### Log destination
 ```
-/sdcard/ALU-LOGS/foxy_<timestamp>.log        ← main RPC capture (text, JSON-lines)
-/sdcard/ALU-LOGS/foxy_<timestamp>.bin        ← raw binary payloads (if JSON parse fails)
-/sdcard/ALU-LOGS/capture.log                 ← patch-internal status/errors
+/sdcard/ALU-DATA-MINE/foxy_<timestamp>.log        ← main RPC capture (text, JSON-lines)
+/sdcard/ALU-DATA-MINE/foxy_<timestamp>.bin        ← raw binary payloads (if JSON parse fails)
+/sdcard/ALU-DATA-MINE/capture.log                 ← patch-internal status/errors
 ```
-User creates `/sdcard/ALU-LOGS/` manually before first run. Patch creates files inside it,
-falls back to `getExternalFilesDir()` if `/sdcard/ALU-LOGS` is missing (logs the fallback in capture.log).
+User creates `/sdcard/ALU-DATA-MINE/` manually before first run. Patch creates files inside it,
+falls back to `getExternalFilesDir()` if `/sdcard/ALU-DATA-MINE` is missing (logs the fallback in capture.log).
 
 ### What gets logged (per RPC)
 ```json
@@ -78,7 +78,7 @@ falls back to `getExternalFilesDir()` if `/sdcard/ALU-LOGS` is missing (logs the
    - `Android.mk`/CMake build in codespace
    - Inline-hook the funnel via Dobby or And64InlineHook (both already referenced in
      PATH_B_RESEARCH.md)
-   - Write JSON-lines to `/sdcard/ALU-LOGS/` (needs MANAGE_EXTERNAL_STORAGE or
+   - Write JSON-lines to `/sdcard/ALU-DATA-MINE/` (needs MANAGE_EXTERNAL_STORAGE or
      use app's external files dir + user copies out)
 5. **DEX patch:** add `dev.alu.cap.CapInit` smali class, call `System.loadLibrary("alucap")`
    from the patched `SafeDKApplication` (or earliest activity), + manifest permissions
@@ -127,4 +127,4 @@ bridge proves a local server + patched client needs zero server secrets.
 4. Build `libalucap.so` logger + Dobby hooks
 5. Patch DEX + manifest, repack, sign (Alpha-04)
 6. Fetch to phone via `fetch-build.sh` (chunked, resumable — phone-load rule)
-7. User: create `/sdcard/ALU-LOGS/`, install, play online normally, harvest logs
+7. User: create `/sdcard/ALU-DATA-MINE/`, install, play online normally, harvest logs
