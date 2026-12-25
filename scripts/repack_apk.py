@@ -9,7 +9,12 @@ is dropped (re-signing happens afterwards with apksigner).
 Source constraints (validated):
   * plain ZIP (no ZIP64 records; all offsets/sizes fit 32 bits)
   * no data descriptors (general-purpose flag bit 3 clear)
-  * no extra fields / comments in central directory headers
+  * no comments in central directory headers
+
+Local header extra fields are preserved byte-for-byte on raw copies. Stored
+entries are re-aligned after the (possibly shifted) layout: 4-byte alignment
+for normal stored entries, 4096 for native `.so` files / originally
+page-aligned stored entries, padding via an appended alignment extra field.
 """
 
 import argparse
@@ -95,6 +100,18 @@ def alignment_extra(header_offset, name_len, align):
     raise SystemExit("could not compute alignment extra")
 
 
+def align_pad(base_offset, align):
+    """Return appended extra-field bytes (possibly empty) aligning base_offset+len."""
+    rem = (-base_offset) % align
+    if rem == 0:
+        return b""
+    length = rem
+    if length < 6:
+        length += align * ((6 - length + align - 1) // align)
+    body = struct.pack("<H", align & 0xFFFF) + b"\x00" * (length - 6)
+    return struct.pack("<HH", 0xD935, length - 4) + body
+
+
 def build_local_header(ver_need, flags, method, mtime, mdate, crc, csize,
                        usize, name_len, extra_len):
     return struct.pack("<IHHHHHIIIHH", LOCAL_SIG, ver_need, flags, method,
@@ -151,8 +168,6 @@ def run(args):
         for r in records:
             if r["flags"] & 0x08:
                 raise SystemExit("data descriptor entry unsupported: " + r["name"])
-            if r["extra_len"] != 0 or r["comment_len"] != 0:
-                raise SystemExit("extra/comment field present: " + r["name"])
             if r["usize"] >= 0xFFFFFFFF or r["csize"] >= 0xFFFFFFFF:
                 raise SystemExit("entry >= 4GiB unsupported: " + r["name"])
             if r["offset"] >= 0xFFFFFFFF:
@@ -215,14 +230,28 @@ def run(args):
                  lusize, lfnlen, lexlen) = struct.unpack("<IHHHHHIIIHH", lh)
                 if lsig != LOCAL_SIG:
                     raise SystemExit("bad local header sig: " + name)
-                if lexlen != 0:
-                    raise SystemExit("local extra field present: " + name)
                 fname = f.read(lfnlen)
                 if fname != name.encode("utf-8"):
                     raise SystemExit("local name mismatch for " + name)
+                local_extra = f.read(lexlen)
                 offset = out.tell()
+                if r["method"] == 0:
+                    orig_data_off = r["offset"] + 30 + lfnlen + lexlen
+                    if orig_data_off % 4096 == 0 or (
+                            name.startswith("lib/") and name.endswith(".so")):
+                        align = 4096
+                    else:
+                        align = 4
+                    pad = align_pad(offset + 30 + lfnlen + len(local_extra), align)
+                    if pad:
+                        local_extra = local_extra + pad
+                        lexlen = len(local_extra)
+                        lh = build_local_header(lver, lflags, lmethod, lmtime,
+                                                lmdate, lcrc, lcsize, lusize,
+                                                lfnlen, lexlen)
                 out.write(lh)
                 out.write(fname)
+                out.write(local_extra)
                 remaining = r["csize"]
                 while remaining > 0:
                     chunk = f.read(min(BUFFER, remaining))
