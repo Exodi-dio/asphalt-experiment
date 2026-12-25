@@ -1,0 +1,103 @@
+name: Capture toolchain test (NDK + Dobby + dex)
+
+# Builds the two native/dex artifacts for the Alpha-04 capture build and
+# verifies the toolchain works on the GitHub runner (no APK involved):
+#   out/arm64-v8a/libalucap.so  + libdobby.so
+#   out/classes13.dex (dev.alu.cap.CapInit / CapInitFactory)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Show Android SDK environment
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          ls "$ANDROID_HOME/platforms" | tail -5
+          ls "$ANDROID_HOME/build-tools" | tail -5
+          ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" || true
+
+      - name: Clone and build Dobby for arm64-v8a (NDK)
+        run: |
+          set -euo pipefail
+          mkdir -p work out/arm64-v8a
+          git clone --depth 1 https://github.com/jmpews/Dobby.git work/dobby-src
+          cmake -S work/dobby-src -B work/dobby-build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDOBBY_BUILD_EXAMPLE=OFF \
+            -DDOBBY_BUILD_TEST=OFF
+          cmake --build work/dobby-build --target dobby -j4
+          find work/dobby-build -name 'libdobby.so' -o -name '*.a' | sort
+          DOBBY_SO=$(find work/dobby-build -name 'libdobby.so' -type f -print -quit)
+          test -n "$DOBBY_SO"
+          cp "$DOBBY_SO" out/arm64-v8a/libdobby.so
+          echo "DOBBY_SO=$DOBBY_SO" >> "$GITHUB_ENV"
+          echo "DOBBY_DIR=$(dirname "$DOBBY_SO")" >> "$GITHUB_ENV"
+          file out/arm64-v8a/libdobby.so
+
+      - name: Compile libalucap.so (arm64-v8a, NDK clang)
+        run: |
+          set -euo pipefail
+          CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          test -x "$CC"
+          "$CC" -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+            -I work/dobby-src/include \
+            -o out/arm64-v8a/libalucap.so \
+            patchsrc/alucap/alucap.c \
+            -L "$DOBBY_DIR" -ldobby -llog -landroid
+          "$STRIP" --strip-unneeded out/arm64-v8a/libalucap.so out/arm64-v8a/libdobby.so || true
+          ls -la out/arm64-v8a/
+          readelf -d out/arm64-v8a/libalucap.so | grep -E 'NEEDED|SONAME' || true
+          readelf -h out/arm64-v8a/libalucap.so | grep -E 'Machine|Class'
+
+      - name: Build classes13.dex (CapInit + CapInitFactory)
+        run: |
+          set -euo pipefail
+          ANDROID_JAR=$(ls -d "$ANDROID_HOME"/platforms/android-36*/android.jar | sort -V | tail -1)
+          test -f "$ANDROID_JAR"
+          echo "android.jar: $ANDROID_JAR"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          echo "build-tools: $BUILD_TOOLS"
+          mkdir -p work/classes work/dexout
+          javac --release 8 -Xlint:-options \
+            -cp "$ANDROID_JAR" \
+            -d work/classes \
+            patchsrc/alucap/CapInit.java patchsrc/alucap/CapInitFactory.java
+          find work/classes -name '*.class'
+          "$BUILD_TOOLS/d8" --release --min-api 28 \
+            --lib "$ANDROID_JAR" \
+            --output work/dexout \
+            $(find work/classes -name '*.class')
+          ls -la work/dexout
+          cp work/dexout/classes.dex out/classes13.dex
+          "$BUILD_TOOLS/dexdump" -f out/classes13.dex | head -12 || true
+          ls -la out/classes13.dex out/arm64-v8a/
+
+      - name: Upload toolchain artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: alucap-toolchain
+          path: |
+            out/arm64-v8a/libalucap.so
+            out/arm64-v8a/libdobby.so
+            out/classes13.dex
+          if-no-files-found: error
+          retention-days: 7
