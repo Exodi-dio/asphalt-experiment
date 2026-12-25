@@ -1,0 +1,71 @@
+name: Reassemble ALU APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  reassemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download all slices
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p slices
+          gh release download v54.1.0a-merged \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'apk-slice-*' \
+            --dir slices
+          ls -la slices | head -5
+          echo "slice count: $(ls slices | wc -l)"
+
+      - name: Concatenate slices
+        run: |
+          cd slices
+          # sort by numeric suffix, concatenate
+          for f in $(ls apk-slice-* | sort -t '-' -k3 -n); do cat "$f"; done > ../alu-merged.apk
+          cd ..
+          ls -la alu-merged.apk
+          stat -c%s alu-merged.apk
+
+      - name: Verify SHA-256
+        run: |
+          ACTUAL=$(sha256sum alu-merged.apk | cut -d' ' -f1)
+          EXPECTED="aa243dac9777c579ed1ea03a04b110b022d7ec4fd9ad6402abc9c3f6f13edd06"
+          echo "actual:   $ACTUAL"
+          echo "expected: $EXPECTED"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::SHA-256 MISMATCH"
+            exit 1
+          fi
+          echo "::notice::SHA-256 VERIFIED"
+
+      - name: Extract libAsphalt9.so
+        run: |
+          # APK is a ZIP; extract only the native lib we need
+          unzip -o alu-merged.apk 'lib/arm64-v8a/libAsphalt9.so' -d extracted
+          ls -la extracted/lib/arm64-v8a/
+          sha256sum extracted/lib/arm64-v8a/libAsphalt9.so
+
+      - name: Quick binary intel (readelf/strings anchors)
+        run: |
+          cd extracted/lib/arm64-v8a
+          echo "=== size ==="
+          stat -c%s libAsphalt9.so
+          echo "=== exported symbol count ==="
+          nm -D --defined-only libAsphalt9.so 2>/dev/null | wc -l
+          echo "=== anchor strings (verify they exist in v54.1.0a) ==="
+          strings -t x libAsphalt9.so 2>/dev/null | grep -m5 -E "foxy.request-mocked|Successfully loaded user state|Unable to read cached offline user state" || echo "anchor strings not found via strings (may be in .rodata compressed)"
+          strings -t x libAsphalt9.so 2>/dev/null | grep -m5 -E "gameoptions.gameloft.com|api-backend.gameloftid" || true
+
+      - name: Upload libAsphalt9.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          path: extracted/lib/arm64-v8a/libAsphalt9.so
+          retention-days: 30
