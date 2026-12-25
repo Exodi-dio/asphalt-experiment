@@ -55,7 +55,7 @@ jobs:
           echo "LAUNCHER=$PWD/$launcher" >> "$GITHUB_ENV"
           ls -la "$launcher"
 
-      - name: Run Reanchor54 headless (proven recipe: 4 CPU, 3 analyzers off)
+      - name: "Run Reanchor54 headless (4 CPU, 3 analyzers off)"
         run: |
           set +e
           mkdir -p work/ghidra-project reanchor54-out
