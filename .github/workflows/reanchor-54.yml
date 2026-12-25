@@ -1,0 +1,100 @@
+name: Ghidra Reanchor v54.1.0a
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  reanchor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Locate and verify the .so
+        run: |
+          find so-artifact -type f
+          SO=$(find so-artifact -name 'libAsphalt9.so' -type f | head -1)
+          echo "SO_PATH=$SO" >> "$GITHUB_ENV"
+          ls -la "$SO"
+          sha256sum "$SO"
+          stat -c%s "$SO"
+
+      - name: Install Ghidra (headless)
+        run: |
+          cd "$RUNNER_TEMP"
+          # Latest public Ghidra release
+          URL=$(curl -sf -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest" \
+            | grep -oE '"browser_download_url": *"[^"]*PUBLIC_[^"]*\.zip"' \
+            | head -1 | sed 's/.*"browser_download_url": *"//; s/"$//')
+          echo "Ghidra URL: $URL"
+          curl -sfL "$URL" -o ghidra.zip
+          unzip -q ghidra.zip
+          GHIDRA_DIR=$(find . -maxdepth 1 -type d -name 'ghidra_*' | head -1)
+          echo "GHIDRA_DIR=$RUNNER_TEMP/$GHIDRA_DIR" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/$GHIDRA_DIR/support/analyzeHeadless" -help 2>&1 | head -3 || true
+
+      - name: Bump Ghidra heap for the 343MB binary
+        run: |
+          # Raise max heap so auto-analysis of the large binary does not OOM
+          PROP="$GHIDRA_DIR/support/application.properties"
+          if [ -f "$PROP" ]; then
+            sed -i 's/^vmargs=.*//' "$PROP" 2>/dev/null || true
+          fi
+          # analyzeHeadless honors vmargs in launch.properties
+          LAUNCH="$GHIDRA_DIR/Framework/launch.properties"
+          if [ -f "$LAUNCH" ]; then
+            grep -q 'vmargs' "$LAUNCH" && sed -i 's/^\(vmargs=\).*/\1-Xmx12g/' "$LAUNCH" \
+              || echo 'vmargs=-Xmx12g' >> "$LAUNCH"
+            echo "launch.properties vmargs:"; grep vmargs "$LAUNCH"
+          fi
+          # Also set via env for safety
+          echo "MaximumHeapSize=12g" >> "$GITHUB_ENV"
+
+      - name: Run Reanchor54 headless
+        run: |
+          mkdir -p reanchor54-out
+          cd "$RUNNER_TEMP"
+          ANALYZE="$GHIDRA_DIR/support/analyzeHeadless"
+          PROJECT_DIR="$RUNNER_TEMP/ghidra-project"
+          mkdir -p "$PROJECT_DIR"
+          # -import the .so, run the script, post-script delete the project to save space
+          "$ANALYZE" "$PROJECT_DIR" ALU54 \
+            -import "$SO_PATH" \
+            -scriptPath "$GITHUB_WORKSPACE/scripts/ghidra" \
+            -postScript Reanchor54.java "$GITHUB_WORKSPACE/reanchor54-out" \
+            -loader "ELF Binary Loader" \
+            2>&1 | tail -120
+
+      - name: Show report head
+        run: |
+          if [ -f reanchor54-out/reanchor54.txt ]; then
+            echo "=== report size ==="; stat -c%s reanchor54-out/reanchor54.txt
+            echo "=== head ==="; head -80 reanchor54-out/reanchor54.txt
+          else
+            echo "NO REPORT PRODUCED"; ls -la reanchor54-out/ 2>/dev/null || true
+          fi
+
+      - name: Upload reanchor report
+        uses: actions/upload-artifact@v4
+        with:
+          name: reanchor54-report
+          path: reanchor54-out/
+          retention-days: 30
