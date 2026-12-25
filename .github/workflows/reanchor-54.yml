@@ -29,78 +29,69 @@ jobs:
 
       - name: Locate and verify the .so
         run: |
+          set -euo pipefail
           find so-artifact -type f
-          SO_REL=$(find so-artifact -name 'libAsphalt9.so' -type f | head -1)
-          SO_ABS="$GITHUB_WORKSPACE/$SO_REL"
-          echo "SO_PATH=$SO_ABS" >> "$GITHUB_ENV"
-          ls -la "$SO_ABS"
-          sha256sum "$SO_ABS"
-          stat -c%s "$SO_ABS"
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          echo "SO_PATH=$SO" >> "$GITHUB_ENV"
+          ls -la "$SO"
+          stat -c%s "$SO"
+          SO_SHA=$(sha256sum "$SO" | cut -d' ' -f1)
+          echo "SO_SHA=$SO_SHA" >> "$GITHUB_ENV"
+          echo "libAsphalt9.so sha256: $SO_SHA"
+          test "$SO_SHA" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96" \
+            || { echo "UNEXPECTED libAsphalt9.so SHA256" >&2; exit 1; }
 
-      - name: Install Ghidra (headless)
+      - name: Download Ghidra (latest public)
         run: |
-          cd "$RUNNER_TEMP"
-          # Latest public Ghidra release
+          set -euo pipefail
+          mkdir -p work
           URL=$(curl -sf -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest" \
-            | grep -oE '"browser_download_url": *"[^"]*PUBLIC_[^"]*\.zip"' \
-            | head -1 | sed 's/.*"browser_download_url": *"//; s/"$//')
+            | jq -r '[.assets[] | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$"))] | .[0].browser_download_url')
           echo "Ghidra URL: $URL"
-          curl -sfL "$URL" -o ghidra.zip
-          unzip -q ghidra.zip
-          GHIDRA_DIR=$(find . -maxdepth 1 -type d -name 'ghidra_*' | head -1)
-          echo "GHIDRA_DIR=$RUNNER_TEMP/$GHIDRA_DIR" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/$GHIDRA_DIR/support/analyzeHeadless" -help 2>&1 | head -3 || true
+          curl -sfL "$URL" -o work/ghidra.zip
+          unzip -q work/ghidra.zip -d work/ghidra
+          launcher=$(find work/ghidra -type f -path '*/support/analyzeHeadless' -print -quit)
+          echo "LAUNCHER=$PWD/$launcher" >> "$GITHUB_ENV"
+          ls -la "$launcher"
 
-      - name: Bump Ghidra heap for the 343MB binary
+      - name: Run Reanchor54 headless (proven recipe: 4 CPU, 3 analyzers off)
         run: |
-          # Find launch.properties (casing varies: Framework vs framework)
-          LAUNCH=""
-          for d in "$GHIDRA_DIR/Framework" "$GHIDRA_DIR/framework"; do
-            [ -f "$d/launch.properties" ] && LAUNCH="$d/launch.properties" && break
-          done
-          if [ -n "$LAUNCH" ]; then
-            echo "Editing $LAUNCH"
-            if grep -q '^vmargs=' "$LAUNCH"; then
-              sed -i 's/^vmargs=.*/vmargs=-Xmx12g -XX:+UseG1GC/' "$LAUNCH"
-            else
-              printf 'vmargs=-Xmx12g -XX:+UseG1GC\n' >> "$LAUNCH"
-            fi
-            grep '^vmargs=' "$LAUNCH" || true
-          else
-            echo "WARNING: launch.properties not found; using Ghidra default heap"
-            find "$GHIDRA_DIR" -maxdepth 2 -name 'launch.properties' 2>/dev/null || true
-          fi
-
-      - name: Run Reanchor54 headless
-        shell: bash
-        run: |
-          set -o pipefail
-          mkdir -p reanchor54-out
-          ANALYZE="$GHIDRA_DIR/support/analyzeHeadless"
-          PROJECT_DIR="$RUNNER_TEMP/ghidra-project"
-          rm -rf "$PROJECT_DIR"; mkdir -p "$PROJECT_DIR"
-          echo "Importing: $SO_PATH"
-          ls -la "$SO_PATH"
-          # -import the .so, run the script. tee keeps full log; pipefail surfaces errors.
-          "$ANALYZE" "$PROJECT_DIR" ALU54 \
+          set +e
+          mkdir -p work/ghidra-project reanchor54-out
+          total_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+          heap_mb=$((total_mb - 2048))
+          if [ "$heap_mb" -gt 12288 ]; then heap_mb=12288; fi
+          if [ "$heap_mb" -lt 2048 ]; then heap_mb=2048; fi
+          export GHIDRA_HEADLESS_MAXMEM="${heap_mb}M"
+          echo "Runner memory total: ${total_mb} MiB; Ghidra heap: $GHIDRA_HEADLESS_MAXMEM"
+          free -m || true
+          "$LAUNCHER" "$PWD/work/ghidra-project" ALU54 \
             -import "$SO_PATH" \
-            -scriptPath "$GITHUB_WORKSPACE/scripts/ghidra" \
-            -postScript Reanchor54.java "$GITHUB_WORKSPACE/reanchor54-out" \
-            -loader "ELF Binary Loader" \
-            2>&1 | tee "$RUNNER_TEMP/reanchor.log" | tail -150
-          echo "analyzeHeadless exit: ${PIPESTATUS[0]}"
+            -overwrite \
+            -analysisTimeoutPerFile 10800 \
+            -max-cpu 4 \
+            -scriptPath "$PWD/scripts/ghidra" \
+            -preScript ConfigureOfflineAnalysis.java \
+            -postScript Reanchor54.java "$PWD/reanchor54-out" \
+            -deleteProject 2>&1 | tee reanchor54-out/headless.log | tail -80
+          status=${PIPESTATUS[0]}
+          echo "Ghidra exit status: $status"
+          exit "$status"
 
-      - name: Show report head
+      - name: Show report summary
+        if: always()
         run: |
           if [ -f reanchor54-out/reanchor54.txt ]; then
             echo "=== report size ==="; stat -c%s reanchor54-out/reanchor54.txt
-            echo "=== head ==="; head -80 reanchor54-out/reanchor54.txt
+            echo "=== anchor headers ==="; grep -nE '^ANCHOR:|NOT FOUND|Occurrences:' reanchor54-out/reanchor54.txt | head -60 || true
+            echo "=== containing functions ==="; sed -n '/CONTAINING FUNCTION SUMMARY/,$p' reanchor54-out/reanchor54.txt | head -80 || true
           else
-            echo "NO REPORT PRODUCED"; ls -la reanchor54-out/ 2>/dev/null || true
+            echo "NO REPORT PRODUCED"; ls -la reanchor54-out/ || true
           fi
 
       - name: Upload reanchor report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: reanchor54-report

@@ -59,12 +59,18 @@ public class Reanchor54 extends GhidraScript {
         "Unable to read cached offline user state and game db.",
         "Successfully loaded user state",
         "gameoptions.gameloft.com",
-        // Foxy RPC registry + send-path helpers (discovery aids):
+            // Foxy RPC registry + send-path helpers (discovery aids):
         "CareerStartRaceRequest",
         "BuyCarRequest",
-        "ServiceRequestOperation",
-        "foxy.request",
         "UserStateRequest",
+        "foxy.request",
+        "foxy.init",
+        "foxy.service",
+        "MockManager.cpp",
+        "ServiceRequestOperation.cpp",
+        "RequestAdapter.cpp",
+        "FoxyServiceManager",
+        "JanusAuthorizationGateway.cpp",
     };
 
     private static final class StringMatch {
@@ -162,7 +168,15 @@ public class Reanchor54 extends GhidraScript {
 
     private void writeReport(File reportFile,
             LinkedHashMap<String, List<StringMatch>> matches) throws IOException {
-        DecompInterface decompiler = null;
+        DecompInterface decompiler = new DecompInterface();
+        try {
+            decompiler.setOptions(new DecompileOptions());
+            decompiler.setSimplificationStyle("decompile");
+            decompiler.openProgram(currentProgram);
+        } catch (RuntimeException e) {
+            println("Reanchor54: decompiler init failed: " + e);
+            decompiler = null;
+        }
         try (PrintWriter out = new PrintWriter(new OutputStreamWriter(
                 new FileOutputStream(reportFile), StandardCharsets.UTF_8))) {
             out.println("Reanchor54 — v54.1.0a Foxy/state re-anchoring");
@@ -187,16 +201,6 @@ public class Reanchor54 extends GhidraScript {
                     out.println();
                     out.println("  Occurrence @ " + formatAddress(m.occurrence));
                     writeReferences(out, m.occurrence, seenFunctions, decompiler);
-                    if (decompiler == null) {
-                        try {
-                            decompiler = new DecompInterface();
-                            decompiler.setOptions(new DecompileOptions());
-                            decompiler.setSimplificationStyle("decompile");
-                            decompiler.openProgram(currentProgram);
-                        } catch (RuntimeException e) {
-                            decompiler = null;
-                        }
-                    }
                 }
                 out.println();
             }
