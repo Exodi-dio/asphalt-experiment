@@ -1,6 +1,17 @@
 # Capture Patch Spec — Foxy RPC Logger (v1)
 > **Target:** `libAsphalt9.so` from `com.gameloft.android.ANMP.GloftA9HM v54.1.0a` (merged, AntiSplit)
 > **APK SHA-256:** `aa243dac9777c579ed1ea03a04b110b022d7ec4fd9ad6402abc9c3f6f13edd06`
+>
+> ### ✅ v54.1.0a VERIFIED (CI run 51844103443, 2026-12-25)
+> - **libAsphalt9.so size:** `343,690,424` bytes (v54.0.5a was 343,606,264 — +84KB, layout shifted as predicted)
+> - **libAsphalt9.so SHA-256:** `72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96`
+> - **Artifact:** `libAsphalt9-v54.1.0a` (ID 17870534753) on asphalt-experiment
+> - **Anchor strings CONFIRMED present (file offsets from `strings -t x`):**
+>   - `Unable to read cached offline user state and game db.` @ `0x50e6b57`
+>   - `Successfully loaded user state` @ `0x518c81a`
+>   - `foxy.request-mocked` @ `0x52629c9`
+>   - `gameoptions.gameloft.com` @ `0x5105098`
+> - These offsets are the Ghidra re-anchoring starting points (xref from string → function).
 > **NOTE:** All offsets below are from the **v54.0.5a** analysis rounds. v54.1.0a is a minor bump
 > but binary layout WILL have shifted. **Every offset must be re-verified in Ghidra/REA before patching.**
 > This spec defines the *what* and *where-to-look*; the codespace round will pin exact bytes.
