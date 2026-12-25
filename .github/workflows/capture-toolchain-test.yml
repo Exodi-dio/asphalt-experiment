@@ -1,8 +1,8 @@
-name: Capture toolchain test (NDK + Dobby + dex)
+name: Capture toolchain test (NDK + ShadowHook + dex)
 
 # Builds the two native/dex artifacts for the Alpha-04 capture build and
 # verifies the toolchain works on the GitHub runner (no APK involved):
-#   out/arm64-v8a/libalucap.so  + libdobby.so
+#   out/arm64-v8a/libalucap.so  + libshadowhook.so (+ libshadowhook_nothing.so)
 #   out/classes13.dex (dev.alu.cap.CapInit / CapInitFactory)
 on:
   workflow_dispatch:
@@ -31,39 +31,23 @@ jobs:
           ls "$ANDROID_HOME/build-tools" | tail -5
           ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" || true
 
-      - name: Clone and build Dobby for arm64-v8a (NDK)
+      - name: Clone and build ShadowHook v2.0.1 for arm64-v8a (NDK)
         run: |
           set -euo pipefail
           mkdir -p work out/arm64-v8a
-          git clone --depth 1 https://github.com/jmpews/Dobby.git work/dobby-src
-          # Newer LLVM integrated assembler rejects Mach-O @PAGE/@PAGEOFF on ELF;
-          # use ELF relocation syntax for the two handler address instructions.
-          python3 - <<'EOF'
-          p = 'work/dobby-src/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm'
-          s = open(p).read()
-          old = ('adrp TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGE\n'
-                 'add TMP_REG_0, TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGEOFF')
-          new = ('adrp TMP_REG_0, common_closure_bridge_handler\n'
-                 'add TMP_REG_0, TMP_REG_0, :lo12:common_closure_bridge_handler')
-          assert old in s, 'expected @PAGE block not found'
-          open(p, 'w').write(s.replace(old, new))
-          print('patched closure_bridge_arm64.asm for ELF assembler')
-          EOF
-          cmake -S work/dobby-src -B work/dobby-build \
+          cmake --version | head -1
+          git clone --depth 1 --branch v2.0.1 https://github.com/bytedance/android-inline-hook.git work/shadowhook-src
+          cmake -S work/shadowhook-src/shadowhook/src/main/cpp -B work/shadowhook-build \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-28 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DDOBBY_BUILD_EXAMPLE=OFF \
-            -DDOBBY_BUILD_TEST=OFF
-          cmake --build work/dobby-build --target dobby -j4
-          find work/dobby-build -name 'libdobby.so' -o -name '*.a' | sort
-          DOBBY_SO=$(find work/dobby-build -name 'libdobby.so' -type f -print -quit)
-          test -n "$DOBBY_SO"
-          cp "$DOBBY_SO" out/arm64-v8a/libdobby.so
-          echo "DOBBY_SO=$DOBBY_SO" >> "$GITHUB_ENV"
-          echo "DOBBY_DIR=$(dirname "$DOBBY_SO")" >> "$GITHUB_ENV"
-          file out/arm64-v8a/libdobby.so
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build work/shadowhook-build -j4
+          find work/shadowhook-build -name '*.so' -o -name '*.a' | sort
+          cp work/shadowhook-build/libshadowhook.so out/arm64-v8a/libshadowhook.so
+          cp work/shadowhook-build/libshadowhook_nothing.so out/arm64-v8a/libshadowhook_nothing.so
+          echo "SHADOWHOOK_BUILD=$PWD/work/shadowhook-build" >> "$GITHUB_ENV"
+          ls -la out/arm64-v8a/
 
       - name: Compile libalucap.so (arm64-v8a, NDK clang)
         run: |
@@ -72,14 +56,15 @@ jobs:
           STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           test -x "$CC"
           "$CC" -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
-            -I work/dobby-src/include \
+            -I work/shadowhook-src/shadowhook/src/main/cpp/include \
             -o out/arm64-v8a/libalucap.so \
             patchsrc/alucap/alucap.c \
-            -L "$DOBBY_DIR" -ldobby -llog -landroid
-          "$STRIP" --strip-unneeded out/arm64-v8a/libalucap.so out/arm64-v8a/libdobby.so || true
+            -L "$SHADOWHOOK_BUILD" -lshadowhook -llog -landroid
+          "$STRIP" --strip-unneeded out/arm64-v8a/libalucap.so out/arm64-v8a/libshadowhook.so || true
           ls -la out/arm64-v8a/
           readelf -d out/arm64-v8a/libalucap.so | grep -E 'NEEDED|SONAME' || true
           readelf -h out/arm64-v8a/libalucap.so | grep -E 'Machine|Class'
+          readelf -lW out/arm64-v8a/libshadowhook.so | grep -E 'ALIGN|LOAD' | head -4
 
       - name: Build classes13.dex (CapInit + CapInitFactory)
         run: |
@@ -110,7 +95,8 @@ jobs:
           name: alucap-toolchain
           path: |
             out/arm64-v8a/libalucap.so
-            out/arm64-v8a/libdobby.so
+            out/arm64-v8a/libshadowhook.so
+            out/arm64-v8a/libshadowhook_nothing.so
             out/classes13.dex
           if-no-files-found: error
           retention-days: 7

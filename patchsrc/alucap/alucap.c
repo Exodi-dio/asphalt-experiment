@@ -16,7 +16,7 @@
 
 #include <jni.h>
 #include <android/log.h>
-#include <dobby.h>
+#include <shadowhook.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -121,7 +121,6 @@ static void capture(const char *dir, const char *type, const uint8_t *payload,
     append_utf8(utf, sizeof(utf), payload, len);
     json_escape(tesc, sizeof(tesc), type ? type : "?");
 
-    pthread_mutex_setlock: ;
     pthread_mutex_lock(&g_loglock);
     fprintf(g_log,
         "{\"ts\":%llu,\"dir\":\"%s\",\"type\":\"%s\",\"len\":%zu,\"ok\":%s,"
