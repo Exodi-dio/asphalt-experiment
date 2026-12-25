@@ -32,8 +32,10 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOGT, __VA_ARGS__)
 
 /* ---- config ---- */
-static const char *DIR_PRIMARY   = "/sdcard/ALU-DATA-MINE";
-static const char *DIR_FALLBACK  = NULL; /* set at init from getExternalFilesDir */
+static char g_dir_primary[600]  = "/sdcard/ALU-DATA-MINE";
+static char g_dir_fallback[600] = ""; /* app external files dir (no permission) */
+static const char *DIR_PRIMARY  = g_dir_primary;
+static const char *DIR_FALLBACK = g_dir_fallback;
 static const size_t PAYLOAD_CAP  = 8192;   /* hex-dump cap per payload */
 static const size_t UTF8_CAP     = 2048;   /* printable-string extraction cap */
 
@@ -57,13 +59,15 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull;
 }
 
+static int dir_writable(const char *d) {
+    if (!d || !d[0]) return 0;
+    mkdir(d, 0777);
+    return access(d, W_OK | X_OK) == 0;
+}
+
 static const char *pick_dir(void) {
-    struct stat st;
-    if (stat(DIR_PRIMARY, &st) == 0 && S_ISDIR(st.st_mode)) return DIR_PRIMARY;
-    if (DIR_FALLBACK) {
-        mkdir(DIR_FALLBACK, 0777);
-        return DIR_FALLBACK;
-    }
+    if (dir_writable(DIR_PRIMARY)) return DIR_PRIMARY;
+    if (dir_writable(DIR_FALLBACK)) return DIR_FALLBACK;
     return NULL;
 }
 
@@ -192,16 +196,24 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     jclass cls = (*env)->FindClass(env, "dev/alu/cap/CapInit");
     if (!cls) { LOGE("CapInit class missing"); return JNI_ERR; }
     jmethodID mid = (*env)->GetStaticMethodID(env, cls, "externalDir", "()Ljava/lang/String;");
-    jstring jdir = NULL;
     if (mid) {
-        jdir = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid);
+        jstring jdir = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid);
         if (jdir) {
             const char *d = (*env)->GetStringUTFChars(env, jdir, NULL);
-            static char fb[512];
-            snprintf(fb, sizeof(fb), "%s/ALU-DATA-MINE", d);
-            (*env)->ReleaseStringUTFChars(env, jdir, d);
-            DIR_FALLBACK = fb;
+            if (d) { snprintf(g_dir_primary, sizeof(g_dir_primary), "%s", d);
+                     (*env)->ReleaseStringUTFChars(env, jdir, d); }
         }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    mid = (*env)->GetStaticMethodID(env, cls, "fallbackDir", "()Ljava/lang/String;");
+    if (mid) {
+        jstring jdir = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid);
+        if (jdir) {
+            const char *d = (*env)->GetStringUTFChars(env, jdir, NULL);
+            if (d) { snprintf(g_dir_fallback, sizeof(g_dir_fallback), "%s", d);
+                     (*env)->ReleaseStringUTFChars(env, jdir, d); }
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
 
     const char *dir = pick_dir();

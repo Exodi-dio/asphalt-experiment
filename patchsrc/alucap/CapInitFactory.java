@@ -26,7 +26,9 @@ public class CapInitFactory extends AppComponentFactory {
     public Application instantiateApplication(ClassLoader cl, String className)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         CapInit.init();
-        return (Application) wrap(super.instantiateApplication(cl, className));
+        Application app = (Application) super.instantiateApplication(cl, className);
+        CapInit.setApplication(app);
+        return (Application) wrap(app);
     }
 
     @Override
