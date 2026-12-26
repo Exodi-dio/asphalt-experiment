@@ -50,3 +50,10 @@ Non-hooked but observed: `0xbce7884` (sret; JWeb send, builds response), `0x0bcc
 - FoxyFunnel54 Ghidra run `51923072453`; callers54 `51939907169`; callers54-extra `51940550009`; quickxref-extra `51940552911`; scan54d `51941199274` (callers + disasm of send chain/wrappers).
 - Build pipeline: `rea-mcp-launcher/.github/workflows/alpha04-build.yml` (downloads verified source slices, patches, repacks, signs, splits into 50 MB `alpha-slice-NNN`, publishes to private release `alu-alpha04`).
 - Fetch script: `~/fetch-alpha.sh` (chunked resumable download to `/sdcard/Download/`).
+
+## 7. Hardening (Alpha-04b, after first on-device launch created no folder)
+- Capture directories are now created immediately in `JNI_OnLoad` (no longer waiting for `libAsphalt9.so`) and again when Java calls `CapInit.nativeSetDirs(primary, fallback)` after `Application` instantiation.
+- Recursive `mkdir_p()` creates missing parent directories (the original single `mkdir()` failed with ENOENT when `…/Android/data/<pkg>/files/` did not yet exist).
+- `CapInit.java` creates the fallback `ALU-DATA-MINE` dir via `getExternalFilesDir(null)` and writes `startup-java.txt` (load status + resolved paths) so capture-layer startup is observable even if `libalucap.so` fails to load.
+- Native status events in `foxy_capture.jsonl`: `session_start` (with output dir + failed-attempt errno list), `wait_lib` heartbeats (1s/5s/15s/60s, then every 60s), `lib_base`, `shadowhook_init`, `hook_install`, `hooks_done`.
+- `g_ready` is set before installing hooks so requests during hook installation are captured.

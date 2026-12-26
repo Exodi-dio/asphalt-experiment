@@ -1,16 +1,19 @@
 /*
  * libalucap — Foxy RPC capture logger for Asphalt Legends Unite v54.1.0a
  *
- * Alpha-04 observation-only build. Hooks Foxy/JWeb request + response funnels
- * and the offline state loader, writes JSON-lines + raw payload files to
- * /sdcard/ALU-DATA-MINE (app external files dir fallback), and snapshots the
- * app-private state files. Does NOT modify game logic, network behavior, or any
- * state the server sees.
+ * Alpha-04b observation-only build (directory + diagnostics hardening):
+ *   - creates output directories immediately at library load (not waiting for
+ *     libAsphalt9.so), using recursive mkdir (parents created as needed)
+ *   - takes primary/fallback output dirs from Java (CapInit already creates the
+ *     app external files dir via getExternalFilesDir, so the fallback parent
+ *     always exists)
+ *   - logs heartbeat/status events (wait_lib, lib_base, shadowhook_init,
+ *     hook_install, hooks_done) so failures are always visible in the JSONL
  *
- * Build (GitHub CI, NDK r27, arm64-v8a):
- *   aarch64-linux-android28-clang -shared -fPIC -O2 \
- *       -I<shadowhook include> alucap.c -o libalucap.so \
- *       -L<shadowhook build> -lshadowhook -llog -landroid
+ * Hooks Foxy/JWeb request + response funnels and the offline state loader,
+ * writes JSON-lines + raw payload files to /sdcard/ALU-DATA-MINE (app external
+ * files dir fallback), and snapshots the app-private state files. Does NOT
+ * modify game logic, network behavior, or any state the server sees.
  *
  * ADDRESS MODEL (verified against v54.1.0a ELF program headers):
  *   Ghidra_address = ELF_vaddr + 0x100000.
@@ -24,20 +27,6 @@
  *   JWebResultAdapter ELF 0x0bd1efa0 (Ghidra 0x0be1efa0) x8 = sret, x0 = service,
  *                                                        x1 = JWebResult*
  *   state loader     ELF 0x0d3e5f14 (Ghidra 0x0d4e5f14)  x0 = manager, x1..x4
- *
- * Struct layouts (verified from decompile + disassembly of v54.1.0a):
- *   Custom 16-byte Foxy string: { char* data @+0x00; u32 length @+0x0c; }
- *   libc++ std::string: byte0 & 1 == 0 -> short (len = byte0>>1, data @+1),
- *                       else long (size @+8, ptr @+16).
- *   Request*:    +0x20 req-id (libc++ string), +0x28 enum (u32),
- *                +0x200 payload custom string, +0x458 second custom string.
- *   JWebResult*: +0x20 status/code (u32), +0x28 bool, +0x48 custom string
- *                (effective url), +0x58 custom string, +0x90 body custom string,
- *                +0xa0 second custom string.
- *
- * All trampolines are naked asm: save x0..x10 + x30, call the C observer with
- * the original registers, restore, then tail-branch to ShadowHook's orig stub.
- * This preserves x8 (sret pointer) and every argument register exactly.
  */
 
 #define _GNU_SOURCE
@@ -74,12 +63,15 @@
 #define SNAP_MAX_PASS   (128u * 1024u * 1024u)
 
 /* ---- runtime state ---- */
+static char g_primary[640] = OUT_PRIMARY;
+static char g_fallback[640] = OUT_FALLBACK;
 static char g_out[640] = "";
 static int g_logfd = -1;
 static uint32_t g_session = 0;
 static uint32_t g_seq = 0;
 static uintptr_t g_base = 0;
 static volatile int g_ready = 0;
+static volatile int g_out_ok = 0;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread int t_in_hook = 0;
 
@@ -310,11 +302,47 @@ static int read_libcxx_str(const void *obj, size_t off, char *out, size_t outsz,
     return 1;
 }
 
+/* ---- package name from /proc/self/cmdline ---- */
+static void get_pkg_name(char *out, size_t outsz) {
+    out[0] = 0;
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    size_t i = 0;
+    while (i < (size_t)n && buf[i] && buf[i] != ':') i++;
+    if (i == 0 || i >= outsz) return;
+    memcpy(out, buf, i);
+    out[i] = 0;
+}
+
 /* ---- output dir / raw files ---- */
+static int mkdir_p(const char *path) {
+    char tmp[760];
+    size_t len = path ? strlen(path) : 0;
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, len + 1);
+    if (len > 1 && tmp[len - 1] == '/') tmp[len - 1] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(tmp, 0777) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0777) != 0 && errno != EEXIST) return -1;
+    struct stat st;
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    return 0;
+}
+
 static int test_writable(const char *dir) {
     if (!dir || !dir[0]) return 0;
-    mkdir(dir, 0777);
-    char p[700];
+    if (mkdir_p(dir) != 0) return 0;
+    char p[760];
     snprintf(p, sizeof(p), "%s/.alu_write_test", dir);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
     if (fd < 0) return 0;
@@ -324,18 +352,65 @@ static int test_writable(const char *dir) {
     return rc == 0;
 }
 
-static int ensure_output_dir(void) {
-    const char *cands[2] = { OUT_PRIMARY, OUT_FALLBACK };
-    for (int i = 0; i < 2; i++) {
-        if (!test_writable(cands[i])) continue;
-        snprintf(g_out, sizeof(g_out), "%s", cands[i]);
-        char p[700];
+/* caller holds g_lock. Opens the log in the first writable candidate dir. */
+static int init_output_locked(void) {
+    if (g_logfd >= 0) return 0;
+    const char *cands[4];
+    int nc = 0;
+    cands[nc++] = g_primary;
+    cands[nc++] = g_fallback;
+    if (strcmp(g_primary, OUT_PRIMARY) != 0) cands[nc++] = OUT_PRIMARY;
+    if (strcmp(g_fallback, OUT_FALLBACK) != 0) cands[nc++] = OUT_FALLBACK;
+
+    char attempts[512];
+    attempts[0] = 0;
+    for (int i = 0; i < nc; i++) {
+        const char *dir = cands[i];
+        if (!dir || !dir[0]) continue;
+        if (!test_writable(dir)) {
+            int e = errno;
+            char tmp[200];
+            snprintf(tmp, sizeof(tmp), "%s:e%d;", dir, e);
+            strncat(attempts, tmp, sizeof(attempts) - strlen(attempts) - 1);
+            continue;
+        }
+        char p[800];
+        snprintf(g_out, sizeof(g_out), "%s", dir);
         snprintf(p, sizeof(p), "%s/raw", g_out);
-        mkdir(p, 0777);
+        mkdir_p(p);
         snprintf(p, sizeof(p), "%s/private", g_out);
-        mkdir(p, 0777);
+        mkdir_p(p);
+        snprintf(p, sizeof(p), "%s/foxy_capture.jsonl", g_out);
+        int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            int e = errno;
+            char tmp[200];
+            snprintf(tmp, sizeof(tmp), "%s:logopen-e%d;", dir, e);
+            strncat(attempts, tmp, sizeof(attempts) - strlen(attempts) - 1);
+            g_out[0] = 0;
+            continue;
+        }
+        g_logfd = fd;
+        if (!g_session) g_session = (uint32_t)(now_ms() & 0xffffffffu);
+        g_out_ok = 1;
+        char pkg[128];
+        get_pkg_name(pkg, sizeof(pkg));
+        if (!pkg[0]) snprintf(pkg, sizeof(pkg), "%s", DEFAULT_PKG);
+        sb_t b;
+        if (sb_init(&b, 1024)) {
+            sb_appendf(&b,
+                "{\"ts\":%llu,\"kind\":\"session_start\",\"session\":%u,\"pid\":%d,"
+                "\"pkg\":\"%s\",\"out\":\"%s\",\"attempts\":",
+                (unsigned long long)now_ms(), (unsigned)g_session, (int)getpid(),
+                pkg, g_out);
+            sb_append_json_str(&b, (const uint8_t *)attempts, strlen(attempts), 512);
+            sb_appends(&b, "}");
+            emit_line_locked(&b);
+        }
+        LOGI("capture dir=%s fd=%d", g_out, g_logfd);
         return 0;
     }
+    LOGE("no writable output dir; attempts=%s", attempts);
     return -1;
 }
 
@@ -546,6 +621,25 @@ static uintptr_t ghidra_to_runtime(uintptr_t ghidra_addr) {
     return g_base + (ghidra_addr - GHIDRA_IMAGE_BASE);
 }
 
+/* ---- status events ---- */
+static void emit_status(const char *kind, const char *name, int ok, uintptr_t val,
+                        int num, const char *msg) {
+    pthread_mutex_lock(&g_lock);
+    sb_t b;
+    if (sb_init(&b, 512)) {
+        sb_appendf(&b,
+            "{\"ts\":%llu,\"kind\":\"%s\",\"name\":\"%s\",\"ok\":%s,"
+            "\"value\":\"0x%llx\",\"num\":%d,\"msg\":",
+            (unsigned long long)now_ms(), kind, name ? name : "",
+            ok ? "true" : "false", (unsigned long long)val, num);
+        const uint8_t *m = (const uint8_t *)(msg ? msg : "");
+        sb_append_json_str(&b, m, strlen((const char *)m), 512);
+        sb_appends(&b, "}");
+        emit_line_locked(&b);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 /* ---- hook table ---- */
 typedef struct {
     const char *name;
@@ -561,21 +655,6 @@ static cap_hook_t g_hooks[] = {
     { "state_load_d4e5f14",  0x0d4e5f14ull, hook_state_entry,   &g_orig_state   },
 };
 
-static void emit_event_simple(const char *name, int ok, uintptr_t target,
-                              int err, const char *msg) {
-    pthread_mutex_lock(&g_lock);
-    sb_t b;
-    if (sb_init(&b, 512)) {
-        sb_appendf(&b,
-            "{\"ts\":%llu,\"kind\":\"hook_install\",\"name\":\"%s\",\"ok\":%s,"
-            "\"target\":\"0x%llx\",\"errno\":%d,\"err\":\"%s\"}",
-            (unsigned long long)now_ms(), name, ok ? "true" : "false",
-            (unsigned long long)target, err, msg ? msg : "");
-        emit_line_locked(&b);
-    }
-    pthread_mutex_unlock(&g_lock);
-}
-
 static int install_hooks(void) {
     int installed = 0;
     size_t n = sizeof(g_hooks) / sizeof(g_hooks[0]);
@@ -584,7 +663,7 @@ static int install_hooks(void) {
         uintptr_t target = ghidra_to_runtime(h->ghidra_addr);
         if (!target) {
             LOGE("hook %s: bad target", h->name);
-            emit_event_simple(h->name, 0, 0, -1, "bad target");
+            emit_status("hook_install", h->name, 0, 0, -1, "bad target");
             continue;
         }
         void *stub = shadowhook_hook_func_addr((void *)target, (void *)h->fn, h->orig);
@@ -593,11 +672,11 @@ static int install_hooks(void) {
             const char *msg = shadowhook_to_errmsg(err);
             LOGE("hook %s FAILED target=%p errno=%d (%s)", h->name,
                  (void *)target, err, msg ? msg : "?");
-            emit_event_simple(h->name, 0, target, err, msg ? msg : "?");
+            emit_status("hook_install", h->name, 0, target, err, msg ? msg : "?");
         } else {
             LOGI("hook %s installed target=%p orig=%p", h->name,
                  (void *)target, (h->orig && *h->orig) ? *h->orig : NULL);
-            emit_event_simple(h->name, 1, target, 0, "");
+            emit_status("hook_install", h->name, 1, target, 0, "installed");
             installed++;
         }
     }
@@ -606,22 +685,6 @@ static int install_hooks(void) {
 
 /* ---- private-state snapshot thread ---- */
 static size_t g_snap_budget = 0;
-
-static void get_pkg_name(char *out, size_t outsz) {
-    out[0] = 0;
-    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[256];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return;
-    buf[n] = 0;
-    size_t i = 0;
-    while (i < (size_t)n && buf[i] && buf[i] != ':') i++;
-    if (i == 0 || i >= outsz) return;
-    memcpy(out, buf, i);
-    out[i] = 0;
-}
 
 /* returns 1 if copied, 0 otherwise */
 static int snap_copy_file(const char *src, const char *dst, unsigned char *buf) {
@@ -653,7 +716,7 @@ static void snap_dir(const char *src, const char *dst, int depth,
     if (depth > 8) return;
     DIR *d = opendir(src);
     if (!d) return;
-    mkdir(dst, 0777);
+    mkdir_p(dst);
     struct dirent *de;
     char sp[512], dp[640];
     while ((de = readdir(d)) != NULL) {
@@ -682,17 +745,18 @@ static void *snapshot_thread(void *arg) {
     if (!pkg[0]) snprintf(pkg, sizeof(pkg), "%s", DEFAULT_PKG);
     const char *subs[] = { "files", "shared_prefs", "no_backup", "databases" };
     unsigned char *buf = (unsigned char *)malloc(65536);
+    while (!g_out_ok) usleep(100000);
     for (;;) {
         if (buf && g_out[0]) {
-            char base[256], dstbase[700];
+            char base[256], dstbase[800];
             snprintf(base, sizeof(base), "/data/data/%s", pkg);
             snprintf(dstbase, sizeof(dstbase), "%s/private", g_out);
-            mkdir(dstbase, 0777);
+            mkdir_p(dstbase);
             g_snap_budget = SNAP_MAX_PASS;
             int nf = 0;
             size_t nb = 0;
             for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
-                char s[512], d[760];
+                char s[512], d[860];
                 snprintf(s, sizeof(s), "%s/%s", base, subs[i]);
                 snprintf(d, sizeof(d), "%s/%s", dstbase, subs[i]);
                 snap_dir(s, d, 0, buf, &nf, &nb);
@@ -718,73 +782,93 @@ static void *snapshot_thread(void *arg) {
 static void *install_thread(void *arg) {
     (void)arg;
     int wait_i = 0;
+    uint64_t start = now_ms();
+    const uint64_t milestones[] = { 1000, 5000, 15000, 60000 };
+    int mi = 0;
     for (;;) {
         uintptr_t b = find_lib_base("libAsphalt9.so");
         if (b) { g_base = b; break; }
+        uint64_t el = now_ms() - start;
+        int beat = 0;
+        if (mi < 4 && el >= milestones[mi]) { beat = 1; mi++; }
+        else if (mi >= 4 && el >= milestones[3] + (uint64_t)(mi - 3) * 60000ull) {
+            beat = 1; mi++;
+        }
+        if (beat) emit_status("wait_lib", "libAsphalt9.so", 0, 0, (int)el, "not mapped yet");
         usleep(wait_i < 500 ? 20000 : 200000);
         wait_i++;
     }
     LOGI("libAsphalt9.so base B=%p (ELF vaddr 0)", (void *)g_base);
+    emit_status("lib_base", "libAsphalt9.so", 1, g_base, 0, "mapped");
 
-    if (ensure_output_dir() != 0) {
-        LOGE("no writable output dir (%s / %s)", OUT_PRIMARY, OUT_FALLBACK);
-    } else {
-        g_session = (uint32_t)(now_ms() & 0xffffffffu);
-        char p[800];
-        snprintf(p, sizeof(p), "%s/foxy_capture.jsonl", g_out);
-        g_logfd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-        LOGI("capture dir=%s logfd=%d", g_out, g_logfd);
-        if (g_logfd >= 0) {
-            pthread_mutex_lock(&g_lock);
-            sb_t b;
-            if (sb_init(&b, 512)) {
-                sb_appendf(&b,
-                    "{\"ts\":%llu,\"kind\":\"session_start\",\"session\":%u,"
-                    "\"base\":\"0x%llx\",\"pkg\":\"%s\"}",
-                    (unsigned long long)now_ms(), (unsigned)g_session,
-                    (unsigned long long)g_base, DEFAULT_PKG);
-                emit_line_locked(&b);
-            }
-            pthread_mutex_unlock(&g_lock);
-        }
-    }
-
-    pthread_mutex_lock(&g_maps_lock);
-    refresh_maps_locked();
-    pthread_mutex_unlock(&g_maps_lock);
+    pthread_mutex_lock(&g_lock);
+    init_output_locked();
+    pthread_mutex_unlock(&g_lock);
 
     int r = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
     int init_errno = shadowhook_get_init_errno();
     if (r != 0 || init_errno != 0) {
         LOGE("shadowhook_init r=%d errno=%d (%s)", r, init_errno,
              shadowhook_to_errmsg(init_errno));
-        emit_event_simple("shadowhook_init", 0, 0, init_errno,
-                          shadowhook_to_errmsg(init_errno));
+        emit_status("shadowhook_init", "init", 0, 0, init_errno,
+                    shadowhook_to_errmsg(init_errno));
     } else {
         LOGI("shadowhook_init ok");
+        emit_status("shadowhook_init", "init", 1, 0, 0, "ok");
     }
 
+    g_ready = 1;
     int n = install_hooks();
     LOGI("installed %d/%zu hooks", n, sizeof(g_hooks) / sizeof(g_hooks[0]));
-    g_ready = 1;
-
-    pthread_t st;
-    if (pthread_create(&st, NULL, snapshot_thread, NULL) == 0)
-        pthread_detach(st);
+    emit_status("hooks_done", "install", n > 0, 0, n, "hooks installed");
 
     return NULL;
 }
 
 /* ---- JNI entry ---- */
+JNIEXPORT void JNICALL Java_dev_alu_cap_CapInit_nativeSetDirs(
+        JNIEnv *env, jclass cls, jstring jprimary, jstring jfallback) {
+    (void)cls;
+    char p[600] = "";
+    char f[600] = "";
+    if (jprimary) {
+        const char *s = (*env)->GetStringUTFChars(env, jprimary, NULL);
+        if (s) {
+            snprintf(p, sizeof(p), "%s", s);
+            (*env)->ReleaseStringUTFChars(env, jprimary, s);
+        }
+    }
+    if (jfallback) {
+        const char *s = (*env)->GetStringUTFChars(env, jfallback, NULL);
+        if (s) {
+            snprintf(f, sizeof(f), "%s", s);
+            (*env)->ReleaseStringUTFChars(env, jfallback, s);
+        }
+    }
+    pthread_mutex_lock(&g_lock);
+    if (p[0]) snprintf(g_primary, sizeof(g_primary), "%s", p);
+    if (f[0]) snprintf(g_fallback, sizeof(g_fallback), "%s", f);
+    init_output_locked();
+    pthread_mutex_unlock(&g_lock);
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)vm;
     (void)reserved;
-    LOGI("JNI_OnLoad: starting deferred hook installer");
+    LOGI("JNI_OnLoad: starting capture");
+    pthread_mutex_lock(&g_lock);
+    init_output_locked();
+    pthread_mutex_unlock(&g_lock);
     pthread_t t;
     if (pthread_create(&t, NULL, install_thread, NULL) == 0) {
         pthread_detach(t);
     } else {
         LOGE("failed to create install thread");
+    }
+    if (pthread_create(&t, NULL, snapshot_thread, NULL) == 0) {
+        pthread_detach(t);
+    } else {
+        LOGE("failed to create snapshot thread");
     }
     return JNI_VERSION_1_6;
 }
