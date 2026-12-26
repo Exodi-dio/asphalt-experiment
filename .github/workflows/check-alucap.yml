@@ -1,0 +1,29 @@
+name: Disasm libalucap trampolines
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download toolchain artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: alucap-toolchain
+          run-id: 51941934071
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: tc
+      - name: Disassemble
+        run: |
+          set -euo pipefail
+          OBJDUMP=$(find "$ANDROID_NDK_HOME" "$ANDROID_HOME" /usr/local/lib/android -name llvm-objdump -type f 2>/dev/null | head -1)
+          NM=$(dirname "$OBJDUMP")/llvm-nm
+          echo "== dynsym =="
+          "$NM" -D tc/arm64-v8a/libalucap.so | head -60 || true
+          echo "== disasm =="
+          "$OBJDUMP" -d --no-show-raw-insn tc/arm64-v8a/libalucap.so | grep -n -A28 -E '<(hook_req_entry|hook_resp_entry|hook_adapter_entry|hook_state_entry|obs_req_hook|g_orig_req)' | head -240 || true
+          echo "== relocs near text =="
+          readelf -r tc/arm64-v8a/libalucap.so | head -80 || true
