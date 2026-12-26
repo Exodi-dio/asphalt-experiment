@@ -82,6 +82,15 @@ jobs:
           echo "Ghidra exit status: $status"
           exit "$status"
 
+      - name: Fail if report missing (script error guard)
+        run: |
+          set -euo pipefail
+          if [ ! -s foxyfunnel54-out/foxyfunnel54.txt ]; then
+            echo "::error::REPORT MISSING — the Ghidra script did not produce foxyfunnel54.txt (likely a compile/load error). See headless.log."
+            exit 1
+          fi
+          echo "report present: $(stat -c%s foxyfunnel54-out/foxyfunnel54.txt) bytes"
+
       - name: Show report summary
         if: always()
         run: |
