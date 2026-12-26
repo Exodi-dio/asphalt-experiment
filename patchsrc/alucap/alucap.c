@@ -805,13 +805,17 @@ static void *install_thread(void *arg) {
     init_output_locked();
     pthread_mutex_unlock(&g_lock);
 
+    /* NOTE: ShadowHook v2.0.1 does not export shadowhook_get_init_errno();
+     * shadowhook_init() returns 0 (or SHADOWHOOK_ERRNO_OK) on success and an
+     * error number otherwise. Do not reference shadowhook_get_init_errno here:
+     * an unresolved symbol would make dlopen() of libalucap.so fail. */
     int r = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
-    int init_errno = shadowhook_get_init_errno();
-    if (r != 0 || init_errno != 0) {
-        LOGE("shadowhook_init r=%d errno=%d (%s)", r, init_errno,
-             shadowhook_to_errmsg(init_errno));
-        emit_status("shadowhook_init", "init", 0, 0, init_errno,
-                    shadowhook_to_errmsg(init_errno));
+    int sh_err = (r != 0) ? shadowhook_get_errno() : 0;
+    const char *sh_msg = (r != 0) ? shadowhook_to_errmsg(sh_err) : "ok";
+    if (r != 0) {
+        LOGE("shadowhook_init r=%d errno=%d (%s)", r, sh_err, sh_msg ? sh_msg : "?");
+        emit_status("shadowhook_init", "init", 0, 0, r,
+                    sh_msg ? sh_msg : "?");
     } else {
         LOGI("shadowhook_init ok");
         emit_status("shadowhook_init", "init", 1, 0, 0, "ok");

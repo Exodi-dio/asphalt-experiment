@@ -70,6 +70,21 @@ jobs:
           readelf -h out/arm64-v8a/libalucap.so | grep -E 'Machine|Class'
           readelf -lW out/arm64-v8a/libshadowhook.so | grep -E 'ALIGN|LOAD' | head -4
 
+      - name: Verify all shadowhook imports are exported by libshadowhook.so
+        run: |
+          set -euo pipefail
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$NM" -D --undefined-only out/arm64-v8a/libalucap.so | awk '{print $NF}' | grep '^shadowhook_' | sort -u > /tmp/cap_imports.txt || true
+          "$NM" -D --defined-only out/arm64-v8a/libshadowhook.so | awk '{print $NF}' | sort -u > /tmp/sh_exports.txt
+          echo "== libalucap shadowhook imports =="; cat /tmp/cap_imports.txt
+          missing=$(comm -23 /tmp/cap_imports.txt /tmp/sh_exports.txt || true)
+          if [ -n "$missing" ]; then
+            echo "FATAL: shadowhook imports NOT exported by libshadowhook.so:"
+            echo "$missing"
+            exit 1
+          fi
+          echo "all shadowhook imports exported OK"
+
       - name: Build classes13.dex (CapInit + CapInitFactory)
         run: |
           set -euo pipefail
