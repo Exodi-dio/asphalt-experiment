@@ -1,0 +1,53 @@
+name: libAsphalt9 ELF headers v54.1.0a
+
+# Cheap companion to the Ghidra passes: dump the v54.1.0a program/section
+# headers so the Ghidra-address -> runtime-hook-address conversion used by
+# libalucap.so can be verified instead of assumed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  headers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Verify + dump ELF headers
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          ls -la "$SO"
+          SO_SHA=$(sha256sum "$SO" | cut -d' ' -f1)
+          test "$SO_SHA" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96" \
+            || { echo "UNEXPECTED libAsphalt9.so SHA256" >&2; exit 1; }
+          mkdir -p elf-out
+          {
+            echo "sha256: $SO_SHA"
+            echo "size: $(stat -c%s "$SO")"
+            echo; echo "=== file ==="; file "$SO" || true
+            echo; echo "=== program headers (readelf -lW) ==="; readelf -lW "$SO"
+            echo; echo "=== section headers (readelf -SW) ==="; readelf -SW "$SO"
+            echo; echo "=== dynamic (readelf -dW, first 40) ==="; readelf -dW "$SO" | head -40
+          } > elf-out/elf-headers.txt
+          cat elf-out/elf-headers.txt
+
+      - name: Upload ELF headers
+        uses: actions/upload-artifact@v4
+        with:
+          name: elf-headers-54
+          path: elf-out/
+          retention-days: 30
