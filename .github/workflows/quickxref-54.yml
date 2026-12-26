@@ -1,0 +1,69 @@
+name: Quick xref scan (JWeb/Foxy anchors)
+
+# Fast (no-Ghidra) ADRP+ADD xref scan on libAsphalt9.so v54.1.0a for the
+# jweb.* telemetry strings and remaining Foxy file anchors.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  quickxref:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Locate and verify the .so
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          echo "SO_PATH=$SO" >> "$GITHUB_ENV"
+          SO_SHA=$(sha256sum "$SO" | cut -d' ' -f1)
+          echo "sha256=$SO_SHA"
+          test "$SO_SHA" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96"
+
+      - name: Run quick xref scanner
+        run: |
+          set -euo pipefail
+          python3 scripts/quickxref.py "$SO_PATH" quickxref-out
+          echo "=== scan.txt ==="
+          cat quickxref-out/scan.txt
+
+      - name: Disassemble around hits (NDK llvm-objdump)
+        run: |
+          set -euo pipefail
+          OBJDUMP=$(find "$ANDROID_NDK_HOME" "$ANDROID_HOME" /usr/local/lib/android -name llvm-objdump -type f 2>/dev/null | head -1 || true)
+          if [ -z "$OBJDUMP" ]; then
+            echo "llvm-objdump not found, trying apt objdump" >&2
+            OBJDUMP=$(command -v aarch64-linux-gnu-objdump || command -v llvm-objdump || true)
+          fi
+          echo "objdump: $OBJDUMP"
+          : > quickxref-out/disasm.txt
+          if [ -n "$OBJDUMP" ] && [ -f quickxref-out/ranges.txt ]; then
+            while IFS=$'\t' read -r name site tgt start stop; do
+              echo "===== $name  site=$site  tgt=$tgt  range=$start..$stop =====" >> quickxref-out/disasm.txt
+              "$OBJDUMP" -d --no-show-raw-insn --start-address="$start" --stop-address="$stop" "$SO_PATH" >> quickxref-out/disasm.txt 2>&1 || true
+            done < quickxref-out/ranges.txt
+          fi
+          wc -l quickxref-out/disasm.txt || true
+          head -120 quickxref-out/disasm.txt || true
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickxref-report
+          path: quickxref-out/
+          retention-days: 30
