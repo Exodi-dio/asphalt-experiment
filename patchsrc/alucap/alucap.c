@@ -487,6 +487,7 @@ __attribute__((visibility("hidden"))) void *g_orig_adapter = NULL;
 __attribute__((visibility("hidden"))) void *g_orig_state = NULL;
 
 #define SAVE_RESTORE_AND_CALL(obs, origsym) \
+    "bti c\n" \
     "stp x0, x1, [sp, #-96]!\n" \
     "stp x2, x3, [sp, #16]\n" \
     "stp x4, x5, [sp, #32]\n" \
