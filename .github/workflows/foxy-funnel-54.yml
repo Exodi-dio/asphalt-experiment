@@ -1,0 +1,102 @@
+name: Ghidra Foxy funnel v54.1.0a
+
+# Targeted follow-up to reanchor-54: recover the actual Foxy request/response
+# dispatch funnels (left UNKNOWN by the first pass) plus the response-dispatch
+# and state-cache paths, so libalucap.so can hook them with real signatures.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  funnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Locate and verify the .so
+        run: |
+          set -euo pipefail
+          find so-artifact -type f
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          echo "SO_PATH=$SO" >> "$GITHUB_ENV"
+          ls -la "$SO"
+          stat -c%s "$SO"
+          SO_SHA=$(sha256sum "$SO" | cut -d' ' -f1)
+          echo "libAsphalt9.so sha256: $SO_SHA"
+          test "$SO_SHA" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96" \
+            || { echo "UNEXPECTED libAsphalt9.so SHA256" >&2; exit 1; }
+
+      - name: Download Ghidra (latest public)
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          URL=$(curl -sf -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest" \
+            | jq -r '[.assets[] | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$"))] | .[0].browser_download_url')
+          echo "Ghidra URL: $URL"
+          curl -sfL "$URL" -o work/ghidra.zip
+          unzip -q work/ghidra.zip -d work/ghidra
+          launcher=$(find work/ghidra -type f -path '*/support/analyzeHeadless' -print -quit)
+          echo "LAUNCHER=$PWD/$launcher" >> "$GITHUB_ENV"
+          ls -la "$launcher"
+
+      - name: "Run FoxyFunnel54 headless (4 CPU, 3 analyzers off)"
+        run: |
+          set +e
+          mkdir -p work/ghidra-project foxyfunnel54-out
+          total_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+          heap_mb=$((total_mb - 2048))
+          if [ "$heap_mb" -gt 12288 ]; then heap_mb=12288; fi
+          if [ "$heap_mb" -lt 2048 ]; then heap_mb=2048; fi
+          export GHIDRA_HEADLESS_MAXMEM="${heap_mb}M"
+          echo "Runner memory total: ${total_mb} MiB; Ghidra heap: $GHIDRA_HEADLESS_MAXMEM"
+          free -m || true
+          "$LAUNCHER" "$PWD/work/ghidra-project" ALU54F \
+            -import "$SO_PATH" \
+            -overwrite \
+            -analysisTimeoutPerFile 10800 \
+            -max-cpu 4 \
+            -scriptPath "$PWD/scripts/ghidra" \
+            -preScript ConfigureOfflineAnalysis.java \
+            -postScript FoxyFunnel54.java "$PWD/foxyfunnel54-out" \
+            -deleteProject 2>&1 | tee foxyfunnel54-out/headless.log | tail -80
+          status=${PIPESTATUS[0]}
+          echo "Ghidra exit status: $status"
+          exit "$status"
+
+      - name: Show report summary
+        if: always()
+        run: |
+          if [ -f foxyfunnel54-out/foxyfunnel54.txt ]; then
+            echo "=== report size ==="; stat -c%s foxyfunnel54-out/foxyfunnel54.txt
+            echo "=== anchor headers ==="; grep -nE '^ANCHOR:|NOT FOUND|Occurrences:|SITE:|Containing function|Created function|Decompilation completed' foxyfunnel54-out/foxyfunnel54.txt | head -80 || true
+            echo "=== containing functions ==="; sed -n '/CONTAINING FUNCTION SUMMARY/,$p' foxyfunnel54-out/foxyfunnel54.txt | head -80 || true
+          else
+            echo "NO REPORT PRODUCED"; ls -la foxyfunnel54-out/ || true
+          fi
+
+      - name: Upload funnel report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxyfunnel54-report
+          path: foxyfunnel54-out/
+          retention-days: 30
