@@ -1,0 +1,58 @@
+name: Caller scan (v54.1.0a)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  callers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Scan callers
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          test "$(sha256sum "$SO" | cut -d' ' -f1)" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96"
+          python3 scripts/callerscan.py "$SO" callers-out \
+            0xbcc388c 0xbcc67e8 0xbd1efa0 0xbd1ebb0 0xbd20e10 0xd3e5f14 0x92f6368 \
+            0x6cd97ac 0x6cd9eac 0x6cda214 0x6cd9a44 0x718b4b8
+          cat callers-out/callers.txt
+
+      - name: Disassemble around call sites
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          OBJDUMP=$(find "$ANDROID_NDK_HOME" "$ANDROID_HOME" /usr/local/lib/android -name llvm-objdump -type f 2>/dev/null | head -1 || true)
+          echo "objdump: $OBJDUMP"
+          : > callers-out/disasm.txt
+          grep '^call@' callers-out/callers.txt | head -120 | while read -r line; do
+            site=$(echo "$line" | sed -E 's/^call@(0x[0-9a-f]+).*/\1/')
+            tgt=$(echo "$line" | sed -E 's/.*-> (0x[0-9a-f]+).*/\1/')
+            s=$((site))
+            start=$(( s > 0x180 ? s - 0x180 : 0 ))
+            stop=$(( s + 0x180 ))
+            printf '===== call site %s -> %s =====\n' "$site" "$tgt" >> callers-out/disasm.txt
+            "$OBJDUMP" -d --no-show-raw-insn --start-address="$start" --stop-address="$stop" "$SO" >> callers-out/disasm.txt 2>&1 || true
+          done
+          wc -l callers-out/disasm.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: callers54
+          path: callers-out/
+          retention-days: 30
