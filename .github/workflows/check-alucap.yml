@@ -24,6 +24,9 @@ jobs:
           echo "== dynsym =="
           "$NM" -D tc/arm64-v8a/libalucap.so | head -60 || true
           echo "== disasm =="
-          "$OBJDUMP" -d --no-show-raw-insn tc/arm64-v8a/libalucap.so | grep -n -A28 -E '<(hook_req_entry|hook_resp_entry|hook_adapter_entry|hook_state_entry|obs_req_hook|g_orig_req)' | head -240 || true
+          "$OBJDUMP" -d --no-show-raw-insn tc/arm64-v8a/libalucap.so > disasm.txt
+          grep -n -B2 -A24 'stp.*x0, x1, \[sp, #-0x60\]' disasm.txt || true
+          echo "== total disasm lines: $(wc -l < disasm.txt) =="
+          sed -n '1,80p' disasm.txt
           echo "== relocs near text =="
           readelf -r tc/arm64-v8a/libalucap.so | head -80 || true
