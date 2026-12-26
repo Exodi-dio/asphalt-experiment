@@ -1,0 +1,56 @@
+name: Disasm specific ranges (v54.1.0a)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  disasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Disassemble target ranges
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          echo "SO=$SO"
+          test "$(sha256sum "$SO" | cut -d' ' -f1)" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96"
+          OBJDUMP=$(find "$ANDROID_NDK_HOME" "$ANDROID_HOME" /usr/local/lib/android -name llvm-objdump -type f 2>/dev/null | head -1 || true)
+          echo "objdump: $OBJDUMP"
+          mkdir -p disasm-out
+          : > disasm-out/disasm.txt
+          while IFS=' ' read -r name start stop; do
+            [ -z "$name" ] && continue
+            echo "===== $name  $start..$stop (ELF vaddr) =====" >> disasm-out/disasm.txt
+            "$OBJDUMP" -d --no-show-raw-insn --start-address="$start" --stop-address="$stop" "$SO" >> disasm-out/disasm.txt 2>&1 || true
+          done <<'EOF'
+converter_bca4008 0xbca3f80 0xbca41c0
+converter_bcc8eb8 0xbcc8e40 0xbcc91ac
+ctor_a51fc00 0xa51fb80 0xa51fe80
+jweb_result_adapter 0xbd1efa0 0xbd1f500
+foxy_service 0xbd1ebb0 0xbd1ec80
+jweb_req_head 0xbcc388c 0xbcc3980
+jweb_resp_head 0xbcc67e8 0xbcc6900
+EOF
+          wc -l disasm-out/disasm.txt
+          grep -n '^=====' disasm-out/disasm.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: disasm54-ranges
+          path: disasm-out/
+          retention-days: 30
