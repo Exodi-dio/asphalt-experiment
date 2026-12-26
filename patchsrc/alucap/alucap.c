@@ -1,17 +1,29 @@
 /*
  * libalucap — Foxy RPC capture logger for Asphalt Legends Unite v54.1.0a
  *
- * Alpha-04 capture build. Purely additive: hooks the Foxy dispatcher funnel
- * (read-only observation) and appends JSON-lines to ALU-DATA-MINE/.
- * Does NOT modify game logic, network behavior, or any state the server sees.
+ * Alpha-04 capture build. Purely additive observation: hooks the Foxy
+ * request/response funnels and the state-cache path (read-only), appending
+ * JSON-lines to /sdcard/ALU-DATA-MINE/. Does NOT modify game logic, network
+ * behavior, or any state the server sees.
  *
- * Build (codespace, NDK r27):
- *   $NDK/build.sh ... or: aarch64-linux-android28-clang -shared -fPIC \
- *       -I<dobby include> alucap.c -o libalucap.so -ldobby -llog -landroid
+ * Build (codespace / CI, NDK r27, arm64-v8a):
+ *   aarch64-linux-android28-clang -shared -fPIC -O2 \
+ *       -I<shadowhook include> alucap.c -o libalucap.so \
+ *       -L<shadowhook build> -lshadowhook -llog -landroid
  *
- * Hook addresses are PLACEHOLDERS — fill from Ghidra re-verification of
- * v54.1.0a libAsphalt9.so (see PATCH_SPEC_capture-v1.md section 2).
- * Offsets are RELATIVE to libAsphalt9.so load base (compute via /proc/self/maps).
+ * ADDRESS MODEL (verified against the v54.1.0a ELF program headers, CI run
+ * 51877356163 — do not change without re-verifying):
+ *   Ghidra image base = 0x100000, i.e. Ghidra_address = ELF_vaddr + 0x100000.
+ *   Segment 1 (.rodata) has p_vaddr=0 / p_offset=0, so ELF vaddr 0 lives at
+ *   file offset 0 and is the offset-0 mapping in /proc/self/maps. Its runtime
+ *   start is B (= g_base below). Therefore:
+ *       runtime_hook_addr = B + (ghidra_addr - 0x100000)
+ *
+ * HOOK SITES are PLACEHOLDERS (ghidra_off = 0 => skipped). Fill g_hooks[] from
+ * the FoxyFunnel54 report (research/foxyfunnel54.txt): request/response funnel
+ * + state loader. Each replacement MUST forward to its g_orig_* trampoline with
+ * the exact target ABI or the game will crash — so offsets and bodies land
+ * together, once the Ghidra decompiles are in hand.
  */
 
 #include <jni.h>
@@ -44,14 +56,16 @@ static FILE *g_log = NULL;
 static FILE *g_bin = NULL;
 static char g_session[64];
 
-/* ---- v54.1.0a offsets (PLACEHOLDERS — verify in Ghidra) ---- */
-/* Foxy request dispatch funnel (v54.0.5a anchor was 0x0be13ce4; DRIFTS) */
-static uintptr_t g_base = 0;                 /* libAsphalt9.so load base */
-static off_t     g_off_req  = 0;             /* request funnel file offset */
-static off_t     g_off_res  = 0;             /* response funnel file offset */
-static off_t     g_off_state = 0;            /* state cache writer offset */
+/* ---- v54.1.0a address conversion (see header comment) ---- */
+#define GHIDRA_IMAGE_BASE 0x100000ull
+static uintptr_t g_base = 0;   /* B: runtime address of ELF vaddr 0 */
 
-/* ---- helpers ---- */
+static uintptr_t ghidra_to_runtime(uintptr_t ghidra_addr) {
+    if (!g_base || !ghidra_addr) return 0;
+    return g_base + (ghidra_addr - GHIDRA_IMAGE_BASE);
+}
+
+/* ---- small helpers ---- */
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -116,7 +130,7 @@ static void json_escape(char *out, size_t outsz, const char *s) {
 
 /* ---- the capture entry (called from every hook) ---- */
 
-static void capture(const char *dir, const char *type, const uint8_t *payload,
+static void capture(const char *type, const uint8_t *payload,
                     size_t len, int is_response, int ok) {
     if (!g_log) return;
     char hex[PAYLOAD_CAP * 2 + 2];
@@ -143,34 +157,12 @@ static void capture(const char *dir, const char *type, const uint8_t *payload,
         fflush(g_bin);
     }
     pthread_mutex_unlock(&g_loglock);
-    (void)dir;
 }
 
-/* ---- hooks (signatures TBD from Ghidra — param passing adapted per funnel) ---- */
-
-/* Generic trampoline record: logs the call site so we can map the funnel
- * even before we fully understand the struct layout. */
-static void hook_req_enter(void *ctx) {
-    /* v54.1.0a: signature determined in Ghidra. Typical Foxy pattern:
-     * x0 = session/dispatcher obj, x1 = request obj (vtable -> type name),
-     * x2 = serialized payload buffer, x3 = payload len.
-     * We dump defensively: try type name via vtable string, else hex of buffer. */
-    LOGI("REQ funnel hit (ctx=%p)", ctx);
-    /* capture(...) filled once offsets confirmed */
-}
-
-static void hook_res_enter(void *ctx) {
-    LOGI("RES funnel hit (ctx=%p)", ctx);
-}
-
-static void hook_state_write(const void *buf, size_t len) {
-    /* state cache writer: dump the full blob (this is the golden artifact) */
-    LOGI("state cache write: %zu bytes", len);
-    capture(NULL, "user_state_cache", (const uint8_t *)buf, len, 1, 1);
-}
-
-/* ---- init ---- */
-
+/* ---- lib base discovery ----
+ * B = runtime start of the offset-0 mapping of the library (= runtime address
+ * of ELF vaddr 0). Scans /proc/self/maps for the mapping whose file offset is 0.
+ */
 static uintptr_t find_lib_base(const char *name) {
     FILE *m = fopen("/proc/self/maps", "r");
     if (!m) return 0;
@@ -180,14 +172,84 @@ static uintptr_t find_lib_base(const char *name) {
         if (!strstr(line, name)) continue;
         /* format: start-end perms offset dev inode pathname */
         unsigned long long start = 0, off = 0;
-        if (sscanf(line, "%llx-%*llx %*s %llx", &start, &off) == 2) {
-            base = (uintptr_t)start - (uintptr_t)off;
-            break;
-        }
+        if (sscanf(line, "%llx-%*llx %*s %llx", &start, &off) != 2) continue;
+        if (off == 0) { base = (uintptr_t)start; break; }
     }
     fclose(m);
     return base;
 }
+
+/* ---- hooks (signatures TBD from the FoxyFunnel54 report) ----
+ * Each replacement receives the target's real arguments. It MUST log what it
+ * needs and then forward to g_orig_* using the exact target ABI. Placeholder
+ * bodies below only log; they are inert until g_hooks[] offsets are filled.
+ */
+static void *g_orig_req   = NULL;
+static void *g_orig_res   = NULL;
+static void *g_orig_state = NULL;
+
+static void hook_req_enter(void) {
+    /* TODO(FoxyFunnel54): request-funnel signature. Log type+payload, then
+     * call g_orig_req with the correct ABI. */
+    LOGI("REQ funnel hit (placeholder)");
+}
+
+static void hook_res_enter(void) {
+    /* TODO(FoxyFunnel54): response-funnel signature. */
+    LOGI("RES funnel hit (placeholder)");
+}
+
+static void hook_state_load(void) {
+    /* TODO(FoxyFunnel54): state loader (FUN_0d4e5f14 analog) — dump the
+     * decrypted user_state/gamedb blob, then call g_orig_state. */
+    LOGI("state load hit (placeholder)");
+}
+
+/* ---- hook table ----
+ * ghidra_off = Ghidra ram address from the report (e.g. 0x0d4e5f14).
+ * 0 => site not resolved yet; install_hooks() skips it. Fill together with the
+ * matching hook body above.
+ */
+typedef struct {
+    const char *name;
+    uintptr_t   ghidra_off;
+    void      (*fn)(void);
+    void      **orig;
+} cap_hook_t;
+
+static cap_hook_t g_hooks[] = {
+    { "foxy_request",  0, hook_req_enter,   &g_orig_req   },
+    { "foxy_response", 0, hook_res_enter,   &g_orig_res   },
+    { "state_load",    0, hook_state_load,  &g_orig_state },
+};
+
+static int install_hooks(void) {
+    g_base = find_lib_base("libAsphalt9.so");
+    if (!g_base) { LOGE("libAsphalt9.so base not found"); return -1; }
+    LOGI("libAsphalt9.so base B=%p (ghidra->runtime: B + addr - 0x100000)", (void *)g_base);
+
+    int installed = 0;
+    size_t n = sizeof(g_hooks) / sizeof(g_hooks[0]);
+    for (size_t i = 0; i < n; i++) {
+        cap_hook_t *h = &g_hooks[i];
+        if (!h->ghidra_off) { LOGI("hook %s: ghidra offset not set, skipping", h->name); continue; }
+        uintptr_t target = ghidra_to_runtime(h->ghidra_off);
+        if (!target) { LOGE("hook %s: runtime addr calc failed", h->name); continue; }
+        void *stub = shadowhook_hook_func_addr((void *)target, (void *)h->fn, h->orig);
+        if (!stub) {
+            int err = shadowhook_get_errno();
+            LOGE("hook %s FAILED target=%p errno=%d (%s)", h->name,
+                 (void *)target, err, shadowhook_to_errmsg(err));
+        } else {
+            LOGI("hook %s installed target=%p orig=%p", h->name,
+                 (void *)target, h->orig && *h->orig ? *h->orig : NULL);
+            installed++;
+        }
+    }
+    return installed;
+}
+
+/* ---- JNI entry ---- */
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     JNIEnv *env = NULL;
@@ -232,12 +294,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 
     LOGI("logger ready, dir=%s", dir);
 
-    /* HOOK INSTALLATION — enabled once Ghidra confirms v54.1.0a offsets.
-     *
-     * g_base = find_lib_base("libAsphalt9.so");
-     * if (g_off_req)  DobbyHook((void*)(g_base + g_off_req),  (void*)hook_req_enter, (void**)&g_orig_req);
-     * if (g_off_res)  DobbyHook((void*)(g_base + g_off_res),  (void*)hook_res_enter, (void**)&g_orig_res);
-     * if (g_off_state) DobbyHook((void*)(g_base + g_off_state), (void*)hook_state_write, (void**)&g_orig_state);
-     */
+    /* Init ShadowHook, then install hooks (no-op until g_hooks[] offsets set). */
+    shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    int init_errno = shadowhook_get_init_errno();
+    if (init_errno != 0) {
+        LOGE("shadowhook_init errno=%d (%s)", init_errno, shadowhook_to_errmsg(init_errno));
+    }
+    install_hooks();
+
     return JNI_VERSION_1_6;
 }
