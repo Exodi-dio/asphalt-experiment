@@ -1,0 +1,58 @@
+name: Quick xref extra (JWeb request path anchors)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  quickxref:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Verify .so
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          echo "SO_PATH=$SO" >> "$GITHUB_ENV"
+          test "$(sha256sum "$SO" | cut -d' ' -f1)" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96"
+
+      - name: Run extra xref scanner
+        run: |
+          set -euo pipefail
+          python3 scripts/quickxref_extra.py "$SO_PATH" quickxref-extra-out
+          cat quickxref-extra-out/scan.txt
+
+      - name: Disassemble around hits
+        run: |
+          set -euo pipefail
+          OBJDUMP=$(find "$ANDROID_NDK_HOME" "$ANDROID_HOME" /usr/local/lib/android -name llvm-objdump -type f 2>/dev/null | head -1 || true)
+          echo "objdump: $OBJDUMP"
+          : > quickxref-extra-out/disasm.txt
+          if [ -n "$OBJDUMP" ] && [ -f quickxref-extra-out/ranges.txt ]; then
+            while IFS=$'\t' read -r name site tgt start stop; do
+              echo "===== $name  site=$site  tgt=$tgt  range=$start..$stop =====" >> quickxref-extra-out/disasm.txt
+              "$OBJDUMP" -d --no-show-raw-insn --start-address="$start" --stop-address="$stop" "$SO_PATH" >> quickxref-extra-out/disasm.txt 2>&1 || true
+            done < quickxref-extra-out/ranges.txt
+          fi
+          wc -l quickxref-extra-out/disasm.txt || true
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickxref-extra
+          path: quickxref-extra-out/
+          retention-days: 30
