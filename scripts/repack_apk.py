@@ -237,8 +237,12 @@ def run(args):
                 offset = out.tell()
                 if r["method"] == 0:
                     orig_data_off = r["offset"] + 30 + lfnlen + lexlen
-                    if orig_data_off % 4096 == 0 or (
-                            name.startswith("lib/") and name.endswith(".so")):
+                    if name.endswith(".so"):
+                        # libAsphalt9.so ELF p_align=0x4000; 16384 is a strict
+                        # superset of the device's 4096 pages and matches the
+                        # ShadowHook max-page-size=16384 build.
+                        align = 16384
+                    elif orig_data_off % 4096 == 0:
                         align = 4096
                     else:
                         align = 4
