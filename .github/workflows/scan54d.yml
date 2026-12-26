@@ -1,0 +1,62 @@
+name: Callers+disasm Foxy/JWeb send chain (v54.1.0a)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libAsphalt9.so artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libAsphalt9-v54.1.0a
+          run-id: 51844103443
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: so-artifact
+
+      - name: Scan callers
+        run: |
+          set -euo pipefail
+          SO=$(find "$PWD/so-artifact" -name 'libAsphalt9.so' -type f | head -1)
+          test "$(sha256sum "$SO" | cut -d' ' -f1)" = "72b8de4070ff898edaa7789bebb644ec27563dff750bf9707b48527cb6c08e96"
+          echo "SO=$SO" >> "$GITHUB_ENV"
+          mkdir -p out
+          python3 scripts/callerscan.py "$SO" out 0xbd203d8 0xbd30544 0xc1d48b8 0x9a14c64 0xbd1eea4 0xbd1f9f0 0xbd1fae4 0xbd211dc 0xbce7884 0xbcc3308
+          cat out/callers.txt
+
+      - name: Disasm ranges
+        run: |
+          set -euo pipefail
+          OBJDUMP=$(find "$ANDROID_NDK_HOME" "$ANDROID_HOME" /usr/local/lib/android -name llvm-objdump -type f 2>/dev/null | head -1 || true)
+          echo "objdump: $OBJDUMP"
+          : > out/disasm.txt
+          while IFS=' ' read -r name start stop; do
+            [ -z "$name" ] && continue
+            echo "===== $name $start..$stop =====" >> out/disasm.txt
+            "$OBJDUMP" -d --no-show-raw-insn --start-address="$start" --stop-address="$stop" "$SO" >> out/disasm.txt 2>&1 || true
+          done <<'RANGES'
+          jweb_send_bce7884 0xbce7884 0xbce8ea4
+          foxy_caller_a 0xbd203d8 0xbd20784
+          foxy_caller_b 0xbd30544 0xbd309dc
+          jweb_caller_c 0xc1d48b8 0xc1d49d0
+          lambda_thunk 0x9a14c64 0x9a14cd0
+          wrapper_1 0xbd1eea4 0xbd1efa0
+          wrapper_2 0xbd1f9f0 0xbd1fae4
+          RANGES
+          wc -l out/disasm.txt
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan54d
+          path: out/
+          retention-days: 30
